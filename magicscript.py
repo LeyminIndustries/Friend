@@ -166,6 +166,11 @@ def extract_flight(text, flight_info):
     )
     data["flight_level"] = match.group("fl") if match else None
 
+    # All cruise levels, for step climbs: "FAOR/FL370/OKMUX/FL390/" -> 370/390
+    match = re.search(r"\bDEST FL:\s*([^\r\n]+)", text, re.IGNORECASE)
+    levels = re.findall(r"FL(\d{2,3})", match.group(1)) if match else []
+    data["flight_levels"] = "/".join(dict.fromkeys(levels)) or data["flight_level"]
+
 
     match = re.search(
         r"\bELEV:\s*DEP\s*(?P<delev>\d+)\s*FT\b",
@@ -391,6 +396,10 @@ def extract_flight(text, flight_info):
     else:
         data["min_fuel"] = None
         data["min_endurance"] = None
+
+
+    match = re.search(r"\bBLOCK FUEL/ENDUR\s+(?P<fuel>\d+)", text, re.IGNORECASE)
+    data["block_fuel"] = match.group("fuel") if match else None
 
 
     # --------------------------------------------------------
@@ -1115,7 +1124,62 @@ def build_iata_map(all_text):
     mapping = dict(ICAO_TO_IATA)
     for icao, iata in re.findall(r"\b([A-Z]{4})/([A-Z]{3})\b", all_text):
         mapping[icao] = iata
+    for icao, iata in re.findall(
+        r"(?:Flight group apt|Adequate airport)\s+([A-Z]{4})\s+-\s+([A-Z]{3})\s+-",
+        all_text
+    ):
+        mapping[icao] = iata
     return mapping
+
+
+def _hhmm_to_min(value):
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*$", str(value or ""))
+    return int(m.group(1)) * 60 + int(m.group(2)) if m else None
+
+
+def _local_time(utc, offset_min):
+    """'05:10' + 120 -> '7:10'.  Returns the UTC time unchanged if the
+    offset is unknown."""
+    t = _hhmm_to_min(utc)
+    if t is None:
+        return utc
+    if offset_min is None:
+        return utc
+    t = (t + offset_min) % (24 * 60)
+    return f"{t // 60}:{t % 60:02d}"
+
+
+def extract_flight_information(all_text):
+    """The FLIGHT INFORMATION pages at the end of the PDF give, per flight,
+    the crew names and the departure / arrival time in local time and UTC.
+    Returns {flight: {captain, first_officer, dep_offset, arr_offset}}."""
+    info = {}
+    for block in re.split(r"FLIGHT INFORMATION", all_text)[1:]:
+        fm = re.search(r"Flight:\s*([A-Z0-9]+)", block)
+        if not fm:
+            continue
+        entry = {}
+        cm = re.search(r"Captain:\s*([^\n]+)", block)
+        om = re.search(r"First Officer:\s*([^\n]+)", block)
+        entry["captain"] = cm.group(1).strip() if cm else None
+        entry["first_officer"] = om.group(1).strip() if om else None
+        for key, label in (("dep_offset", "Departure Time"), ("arr_offset", "Arrival Time")):
+            tm = re.search(
+                label + r":\s*\d{2}\s+[A-Z]{3}\s+(\d{1,2}:\d{2})\s*\(\s*\d{2}\s+[A-Z]{3}\s+(\d{1,2}:\d{2})\s*UTC",
+                block
+            )
+            if tm:
+                diff = _hhmm_to_min(tm.group(1)) - _hhmm_to_min(tm.group(2))
+                # Wrap across midnight to the range -12h .. +14h.
+                if diff > 14 * 60:
+                    diff -= 24 * 60
+                elif diff < -12 * 60:
+                    diff += 24 * 60
+                entry[key] = diff
+            else:
+                entry[key] = None
+        info[fm.group(1).upper()] = entry
+    return info
 
 
 def grid_panel(c, x, y, w, h, d, sector, iata):
@@ -1175,16 +1239,16 @@ def grid_panel(c, x, y, w, h, d, sector, iata):
     box(3, 3, 0, 0)
     box(4, 4, 0, 0, "FINAL FUEL", 5.5, fill=GRID_GREEN)
     box(5, 5, 0, 0)
-    box(0, 1, 1, 1, d.get("captain"), 7, align="left")
+    box(0, 1, 1, 1, d.get("captain_name") or d.get("captain"), 7, align="left")
     box(2, 2, 1, 1, "DEP BAY", 5.5)
     box(3, 3, 1, 1, "ARR BAY", 5.5)
-    box(4, 5, 1, 1, "", 7)
+    box(4, 5, 1, 1, d.get("first_officer"), 7, align="left")
 
     # Rows 3-8: route, times, alternates, clearance.
     box(0, 0, 2, 2, "DEP", 7, fill=GRID_BLUE)
     box(1, 1, 2, 2)
     box(2, 2, 2, 2, "FL", 7, fill=GRID_BLUE)
-    box(3, 3, 2, 2, d.get("flight_level"), 9)
+    box(3, 3, 2, 2, d.get("flight_levels") or d.get("flight_level"), 9)
     box(4, 4, 2, 2)
     box(5, 5, 2, 2, "ARR", 7, fill=GRID_BLUE)
 
@@ -1195,30 +1259,37 @@ def grid_panel(c, x, y, w, h, d, sector, iata):
     box(4, 4, 3, 3)
     box(5, 5, 3, 3, arr, 9, VALUE)
 
-    box(0, 0, 4, 4, d.get("etd"), 9, VALUE)
+    box(0, 0, 4, 4, _local_time(d.get("etd"), d.get("dep_offset")), 9, VALUE)
     box(1, 1, 4, 4, "PLAN PAX", 5)
     box(2, 2, 4, 4, "ALT 1", 6.5)
     box(3, 3, 4, 4, str(d.get("alt1_airport") or "").split("/")[0], 7.5)
-    box(4, 4, 4, 4, d.get("alt1_fuel"), 7.5)
-    box(5, 5, 4, 4, d.get("scheduled_arrival"), 9, VALUE)
+    box(4, 4, 4, 4, d.get("alt1_display_fuel"), 7.5)
+    box(5, 5, 4, 4, _local_time(d.get("scheduled_arrival"), d.get("arr_offset")), 9, VALUE)
 
     box(0, 0, 5, 5, reg[-3:] if reg else "", 7.5)
     box(1, 1, 5, 5, d.get("pax"), 7.5, VALUE)
     box(2, 2, 5, 5, "ALT2", 6.5)
     box(3, 3, 5, 5, str(d.get("alt2_airport") or "").split("/")[0], 7.5)
-    box(4, 4, 5, 5, d.get("alt2_fuel"), 7.5)
-    box(5, 5, 5, 5, arr_info.get("tl", ""), 7.5)
+    box(4, 4, 5, 5, d.get("alt2_display_fuel"), 7.5)
+    box(5, 5, 5, 5)  # transition level: written in
 
-    box(0, 0, 6, 6)
+    # Planned runways: departure from the SID, arrival from the STAR
+    # (e.g. "VHA.I05.RW05" -> 05).  A side that is not in the PDF stays blank.
+    def runway(proc):
+        m = re.search(r"\bRW(\d{2}[LRC]?)\b", str(proc or ""))
+        return m.group(1) if m else ""
+    dep_rwy, arr_rwy = runway(d.get("sid")), runway(d.get("star"))
+    box(0, 0, 6, 6, f"{dep_rwy}/{arr_rwy}" if (dep_rwy or arr_rwy) else "", 8)
     box(1, 4, 6, 7, label="CLEARANCE")
     box(5, 5, 6, 6, f"({elev}')" if elev else "", 7.5)
-    box(0, 0, 7, 7, fill=GRID_GREEN)
-    box(5, 5, 7, 7, _fmt_weight(d.get("max_ldw")), 8, VALUE, fill=GRID_GREEN)
+    # Planned take-off weight (left) and planned landing weight (right).
+    box(0, 0, 7, 7, d.get("towt"), 8, VALUE, fill=GRID_GREEN)
+    box(5, 5, 7, 7, d.get("lndwt"), 8, VALUE, fill=GRID_GREEN)
 
     # Row 9: ATIS / cabin headings.
     box(0, 1, 8, 8, "DEP ATIS", 5, fill=GRID_GREY)
-    box(2, 2, 8, 8, dep_info.get("atis", ""), 6)
-    box(3, 3, 8, 8, arr_info.get("atis", ""), 6)
+    box(2, 2, 8, 8)  # ATIS frequencies: written in
+    box(3, 3, 8, 8)
     box(4, 4, 8, 8, "ARR ATIS", 5, fill=GRID_GREY)
     box(5, 5, 8, 8, "CABIN", 5.5, fill=GRID_GREEN)
 
@@ -1230,45 +1301,81 @@ def grid_panel(c, x, y, w, h, d, sector, iata):
         box(2, 2, first + i, first + i, label, 5.5,
             fill=GRID_GREEN if i < 4 else None)
         box(3, 3, first + i, first + i)
-    box(4, 4, first, last)
+    # ARR ATIS column: open area, with four boxes at the bottom (just above
+    # V1) for the fuel tank quantities: FUEL / L / C / R, written in.
+    box(4, 4, first, last - 4)
+    box(4, 4, last - 3, last - 3, "FUEL", 6, fill=GRID_GREEN)
+    for i, tank in enumerate(("L", "C", "R")):
+        box(4, 4, last - 2 + i, last - 2 + i, tank, 6.5, align="left")
     box(5, 5, first, last)
 
-    # Rows 22-25: weights and aircraft differences.
+    # CABIN column: arrival airport max temperature (TAF) and QNH (METAR),
+    # printed at the bottom like on the paper yoke.
+    for row, value in ((last - 1, d.get("dest_tx")), (last, d.get("dest_qnh"))):
+        if value:
+            bx, bw = colx[5], colx[6] - colx[5]
+            bottom, bh = rowtop[row + 1], rowtop[row] - rowtop[row + 1]
+            fit_text(c, str(value), bx + 2.5, bottom + (bh - 8 * 0.72) / 2.0,
+                     bw - 5, 9, 8, 4, BOLD, align="center")
+
+    # Rows 22-25: weights and aircraft differences (NG differences PDF).
+    # Yes/no values: yellow when NO, white otherwise.
+    def yn_fill(value):
+        return GRID_YELLOW if (value or "").strip().upper() == "NO" else None
+
     r = last + 1
     italic = "Helvetica-BoldOblique"
-    box(0, 0, r, r, diff("Certification"), 6.5, italic, fill=GRID_YELLOW)
-    box(1, 1, r, r, "CAT", 6)
-    box(2, 2, r, r, diff("Category of Aircraft"), 6.5)
-    box(3, 3, r, r, "IFS FUEL", 5.5, italic)
-    box(4, 4, r, r, "V1", 6)
-    box(5, 5, r, r, diff("V1 Aural enabled"), 6.5, fill=GRID_YELLOW)
-
-    box(0, 0, r + 1, r + 1, _fmt_weight(d.get("max_tow")), 6.5, italic)
-    box(1, 1, r + 1, r + 1, "DUAL BATT", 5.5)
-    box(2, 2, r + 1, r + 1, diff("Dual Battery"), 6.5)
-    box(3, 3, r + 1, r + 1)
-    box(4, 4, r + 1, r + 1, "1000", 6)
-    box(5, 5, r + 1, r + 1, diff("‘1000ft’ radio call"), 6.5)
-
-    box(0, 0, r + 2, r + 2, _fmt_weight(d.get("max_ldw")), 6.5, italic)
-    box(1, 1, r + 2, r + 2, "FLAP 15", 6)
-    box(2, 2, r + 2, r + 2, diff("Flap 15 Normal Landing"), 6.5, italic)
-    box(3, 3, r + 2, r + 2, "RECOM FUEL", 5, italic)
-    box(4, 4, r + 2, r + 2, "500", 6)
-    box(5, 5, r + 2, r + 2, diff("‘500ft’ radio call"), 6.5, fill=GRID_YELLOW)
-
-    box(0, 0, r + 3, r + 3, _fmt_weight(d.get("max_zfw")), 6.5, italic)
-    box(1, 1, r + 3, r + 3, "SFP", 6)
-    box(2, 2, r + 3, r + 3, _display_difference(
-        "Short Field Performance (SFP)", diffs.get("Short Field Performance (SFP)")) or "", 6.5)
-    box(3, 3, r + 3, r + 3)
-    box(4, 4, r + 3, r + 3, "MIN", 6)
-    box(5, 5, r + 3, r + 3, diff("‘Minimums’ radio call"), 6.5)
+    sfp = _display_difference("Short Field Performance (SFP)",
+                              diffs.get("Short Field Performance (SFP)")) or ""
+    rows = (
+        # col 1                                col 2         col 3                            col 4                                col 5   col 6
+        (diff("Certification"),               "CAT",        diff("Category of Aircraft"),    ("IFS FUEL", 5.5, italic),           "V1",   diff("V1 Aural enabled")),
+        (_fmt_weight(d.get("max_tow")),       "DUAL BATT",  diff("Dual Battery"),            (d.get("block_fuel"), 6.5, italic),  "1000", diff("‘1000ft’ radio call")),
+        (_fmt_weight(d.get("max_ldw")),       "FLAP 15",    diff("Flap 15 Normal Landing"),  ("RECOM FUEL", 5, italic),           "500",  diff("‘500ft’ radio call")),
+        (_fmt_weight(d.get("max_zfw")),       "SFP",        sfp,                             (None, 6, BOLD),                     "MIN",  diff("‘Minimums’ radio call")),
+    )
+    yes_no_rows = {"DUAL BATT", "SFP"}
+    for i, (c1, c2, c3, c4, c5, c6) in enumerate(rows):
+        box(0, 0, r + i, r + i, c1, 6.5, italic)
+        box(1, 1, r + i, r + i, c2, 5.5 if len(c2) > 4 else 6)
+        box(2, 2, r + i, r + i, c3, 6.5, italic if c2 == "FLAP 15" else BOLD,
+            fill=yn_fill(c3) if c2 in yes_no_rows else None)
+        box(3, 3, r + i, r + i, c4[0], c4[1], c4[2])
+        box(4, 4, r + i, r + i, c5, 6)
+        box(5, 5, r + i, r + i, c6, 6.5, fill=yn_fill(c6))
 
     # Heavier outline around the whole panel.
     c.setLineWidth(1.2)
     c.rect(x, y, w, h)
     c.setLineWidth(1)
+
+
+def arrival_weather(airport_wx, day):
+    """(max temperature, QNH) for the arrival airport.
+    Max temperature: TX group of the TAF, preferring the one dated on the
+    flight day (TX28/0912Z -> 28).  QNH: the latest METAR (Q1023 -> 1023).
+    Either is None when the PDF does not have it."""
+    if not airport_wx:
+        return None, None
+    strip = lambda t: t.replace(WX_START, "").replace(WX_END, "")
+
+    tx = None
+    for taf in airport_wx.get("tafs", []):
+        groups = re.findall(r"\bTX(M?\d{2})/(\d{2})\d{2}Z", strip(taf))
+        if groups:
+            chosen = next((g for g in groups if g[1] == day), groups[0])
+            tx = chosen[0].replace("M", "-").lstrip("0") or "0"
+            if tx.startswith("-"):
+                tx = "-" + (tx[1:].lstrip("0") or "0")
+            break
+
+    qnh = None
+    for metar in airport_wx.get("metars", []):
+        m = re.search(r"\bQ(\d{4})\b", strip(metar))
+        if m:
+            qnh = m.group(1)
+            break
+    return tx, qnh
 
 
 def create_grid_yoke(output):
@@ -1286,8 +1393,13 @@ def create_grid_yoke(output):
         (margin, margin),
         (margin + panel_w + gap, margin),
     ]
+    wx = {a["airport"]: a for a in output.get("weather", {}).get("airports", [])}
     for i in range(4):
         d = flights[i] if i < len(flights) else None
+        if d is not None:
+            d = dict(d)
+            day = str(d.get("date") or "")[:2]
+            d["dest_tx"], d["dest_qnh"] = arrival_weather(wx.get(d.get("destination")), day)
         px, py = positions[i]
         grid_panel(c, px, py, panel_w, panel_h, d, i + 1, iata)
     c.save()
@@ -1699,6 +1811,13 @@ def extract_notam_section(all_text):
 
     # End airport NOTAM extraction at the first FIR heading that is
     # followed by an actual FIR airport list, not the introductory sentence.
+    # Read to the end of the NOTAM list.  FIR sections are skipped one by
+    # one in extract_grouped_notams, so airports listed after a FIR section
+    # are still kept.
+    end = re.search(r"\nNOTAMs excluded|\nEnd of NOTAM information", tail)
+    if re.search(r"\nFIR\(s\):", tail, re.IGNORECASE):
+        return tail[:end.start()] if end else tail
+
     marker = re.search(
         r"\nFIR\(s\):\s*[A-Z0-9 ]+\s*\n\s*(?:Flight group apt|FIR)",
         tail,
@@ -1761,6 +1880,14 @@ def extract_grouped_notams(notam_text):
         if am:
             finish()
             current_airport = am.group(1).upper()
+            continue
+
+        # A FIR heading ("FIR FAJA Climb (I) Descent (II)") starts a block of
+        # FIR NOTAMs.  These are not wanted: skip everything up to the next
+        # airport heading.
+        if re.match(r"^FIR\s+[A-Z]{4}\b", line) and not re.match(r"^FIR\(s\)", line):
+            finish()
+            current_airport = None
             continue
 
         # CrewBriefing sometimes puts the separator at the end of the
@@ -2205,9 +2332,15 @@ def build_results(pdf_file):
     aircraft_map = build_dynamic_aircraft_map(ng_pdf) if ng_pdf else {}
 
     results = []
+    flight_info = extract_flight_information(all_text)
 
     for flight in flights:
         data = extract_flight(flight["text"], flight)
+        fi = flight_info.get(data["flight"], {})
+        data["captain_name"] = fi.get("captain")
+        data["first_officer"] = fi.get("first_officer")
+        data["dep_offset"] = fi.get("dep_offset")
+        data["arr_offset"] = fi.get("arr_offset")
         data["equipment"] = extract_equipment(flight["text"])
 
         diff_data = aircraft_difference_data(
