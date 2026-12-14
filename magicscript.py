@@ -1209,15 +1209,52 @@ def grid_panel(c, x, y, w, h, d, sector, iata):
         c.setLineWidth(0.5)
         c.rect(bx, bottom, bw, bh)
         if label:
-            fit_text(c, label, bx + 2.5, top - 7, bw - 5, 6,
-                     5, 4, BOLD)
+            fit_text(c, label, bx + 2.5, top - 8.5, bw - 5, 8,
+                     7.5, 4, BOLD)
         if text not in (None, ""):
-            text = str(text)
-            baseline = bottom + (bh - size * 0.72) / 2.0
-            if label:
-                baseline -= 2
-            fit_text(c, text, bx + 2.5, baseline, bw - 5, size * 1.15,
-                     size, 4, font, align=align)
+            draw_max(str(text), font, bx, bottom, bw, bh, align)
+
+    def draw_max(text, font, bx, bottom, bw, bh, align="center"):
+        """Largest font that fits the box.  One line is tried first; text
+        with spaces is also tried on two lines, and whichever gives the
+        bigger letters is used.  Never crosses the box edges."""
+        pad = 2.5
+        avail = bw - 2 * pad
+
+        def fit(lines, height_cap):
+            size = min(height_cap, 16)
+            widest = max(stringWidth(t, font, size) for t in lines)
+            if widest > avail:
+                size *= avail / widest
+            return max(size, 4)
+
+        best_lines = [text]
+        best_size = fit(best_lines, bh * 0.66)
+
+        words = text.split()
+        if len(words) > 1:
+            splits = [(" ".join(words[:k]), " ".join(words[k:]))
+                      for k in range(1, len(words))]
+            two = min(splits, key=lambda p: max(stringWidth(t, font, 10) for t in p))
+            size2 = fit(list(two), bh * 0.43)
+            if size2 > best_size * 1.12:
+                best_lines, best_size = list(two), size2
+
+        size = best_size
+        leading = size * 1.02
+        block = size * 0.72 + leading * (len(best_lines) - 1)
+        baseline = bottom + (bh - block) / 2.0 + leading * (len(best_lines) - 1)
+        c.setFont(font, size)
+        for line_text in best_lines:
+            width = stringWidth(line_text, font, size)
+            if align == "left":
+                tx = bx + pad
+            elif align == "right":
+                tx = bx + bw - pad - width
+            else:
+                tx = bx + (bw - width) / 2.0
+            c.drawString(tx, baseline, line_text)
+            baseline -= leading
 
     def diff(key):
         return _clean_diff_value(diffs.get(key))
@@ -1313,10 +1350,8 @@ def grid_panel(c, x, y, w, h, d, sector, iata):
     # printed at the bottom like on the paper yoke.
     for row, value in ((last - 1, d.get("dest_tx")), (last, d.get("dest_qnh"))):
         if value:
-            bx, bw = colx[5], colx[6] - colx[5]
-            bottom, bh = rowtop[row + 1], rowtop[row] - rowtop[row + 1]
-            fit_text(c, str(value), bx + 2.5, bottom + (bh - 8 * 0.72) / 2.0,
-                     bw - 5, 9, 8, 4, BOLD, align="center")
+            draw_max(str(value), BOLD, colx[5], rowtop[row + 1],
+                     colx[6] - colx[5], rowtop[row] - rowtop[row + 1])
 
     # Rows 22-25: weights and aircraft differences (NG differences PDF).
     # Yes/no values: yellow when NO, white otherwise.
